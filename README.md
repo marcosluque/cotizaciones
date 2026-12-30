@@ -69,8 +69,11 @@ La fórmula siempre sigue el mismo orden (solo el primer dato es obligatorio):
 
 ## Instalación (2 minutos)
 
-1. Abre tu hoja de Google Sheets y ve a **Extensiones > Apps Script**.
-2. Borra el contenido que haya por defecto, pega el archivo **`cotizaciones.gs`** entero y guarda (**Ctrl + S**).
+1. Pulsa en el botón de abajo para abrir el código y haz clic en el icono de **copiar** (arriba a la derecha, *Copy raw file*):
+
+   [![Copiar archivo cotizaciones.gs](https://img.shields.io/badge/Copiar_archivo-cotizaciones.gs-2ea44f?style=for-the-badge)](./cotizaciones.gs)
+
+2. Abre tu hoja de Google Sheets, ve a **Extensiones > Apps Script**, borra lo que haya por defecto, pega el código y guarda (**Ctrl + S**).
 3. En tu hoja, ve a **Archivo > Configuración** y elige la región **España** *(solo hay que cambiarla si no es tu opción por defecto)*, para usar coma decimal y separar los argumentos con punto y coma `;`.
 
 > **Nota sobre el formato automático:** el script incluye un disparador `onEdit` que da formato automático a fechas, precios y porcentajes al escribir la fórmula, y reescribe automáticamente `link`, `holdings` y `grafica` para generar hipervínculos y minigráficas.
