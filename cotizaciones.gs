@@ -217,9 +217,6 @@
  * @customfunction
  */
 function COTIZACIONES(codigo, opcion, dato1, dato2, dato3, dato4) {
-  // El "cuándo" apunta a una celda vacía: en blanco, no otra cifra
-  if (dato1 === "" && admitePeriodo_(opcion)) return "";
-
   try {
     const pedido = separarReal_([opcion, dato1, dato2, dato3, dato4]);
     REAL_ = pedido.real;
@@ -230,7 +227,14 @@ function COTIZACIONES(codigo, opcion, dato1, dato2, dato3, dato4) {
     SIN_DIVIDENDOS_ = sinDiv.sinDiv;
     SIN_DIVIDENDOS_USADO_ = false;
 
-    const resultado = calcular_.apply(null, [codigo].concat(sinDiv.args));
+    const sinDivisa = separarDivisa_(sinDiv.args);
+    DIVISA_ = sinDivisa.divisa;
+
+    const args = sinDivisa.args;
+    // El "cuándo" apunta a una celda vacía: en blanco, no otra cifra
+    if (sinDivisa.primerVacio && admitePeriodo_(args[0])) return "";
+
+    const resultado = calcular_.apply(null, [codigo].concat(args));
     // Mejor un error que dar como real una cifra sin descontar la inflación
     if (REAL_ && !REAL_USADO_ && resultado !== "") {
       throw new Error('"_REAL" solo sirve para rentabilidades y tablas');
@@ -346,23 +350,21 @@ let SIN_DIVIDENDOS_USADO_ = false;
 
 /** ¿El tercer argumento de esta opción es un "cuándo" o un número de orden? */
 function admitePeriodo_(opcion) {
+  if (opcion === undefined || opcion === null) return false;
   const sufijos = new RegExp("_(" + MONEDAS_ + "|SIN[_\\s-]?DIVIDENDOS?|REAL)(?=_|$)", "gi");
   const o = String(opcion).trim()
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(sufijos, "");
-  return /^(rentabilidad(_anualizad[oa])?|anualizad[oa]|dividendos(_sobre_compra)?|volatilidad|max(_fecha)?|min(_fecha)?|(maximo|max)_drawd[oa]wn|drawd[oa]wn_actual|tabla(_dividendos|_yield)?|yield|cierre|posicion|sector|porcentaje_sector|grafica)$/i.test(o);
+  return /^(rentabilidad(_anualizad[oa])?|anualizad[oa]|dividendos(_sobre_compra)?|volatilidad|max(_fecha)?|min(_fecha)?|(maximo|max)_drawd[oa]wn|drawd[oa]wn_actual|tabla(_dividendos|_yield)?|yield|cierre|posicion|concentracion|sector|porcentaje_sector|grafica)$/i.test(o);
 }
 
 /** Interpreta la opción pedida y llama a quien la calcula. */
-function calcular_(codigo, opcion, fecha1, fecha2, extra, extra2) {
+function calcular_(codigo, opcion, fecha1, fecha2) {
   if (!codigo) return "";
   if (/^\s*GR[AÁ]FICA/i.test(String(codigo))) {
     throw new Error('Vuelve a introducir la fórmula o usa =SPARKLINE(CT(código; "grafica"; periodo))');
   }
   codigo = String(codigo).trim().toUpperCase();
 
-  const sinDivisa = separarDivisa_([opcion, fecha1, fecha2, extra, extra2]);
-  DIVISA_ = sinDivisa.divisa;
-  [opcion, fecha1, fecha2] = sinDivisa.args;
   if (DIVISA_ && /^(AUM|NAV)$/i.test(String(opcion).trim())) {
     throw new Error("AUM y NAV no se convierten: Yahoo no indica en qué divisa los da");
   }
@@ -473,12 +475,13 @@ function separarReal_(args) {
     if (typeof x !== "string") return x;
     const t = x.trim().toUpperCase();
     const codigo = ALIAS_PAIS_[t] || t;
-    if (PAISES_.indexOf(codigo) >= 0) { pais = codigo; return ""; }
+    if (PAISES_.indexOf(codigo) >= 0) { pais = codigo; return undefined; }
     return x.trim().replace(sufijo, "");
   });
-  // El hueco que deja el país no debe desplazar a los demás argumentos
+  if (limpios[0] === undefined) limpios.shift();
+  // El hueco que deja el país no debe desplazar a los demás argumentos ni ocultar celdas vacías
   const sinHuecos = limpios.filter((x, i) =>
-    i === 0 || (x !== "" && x !== null && x !== undefined));
+    i === 0 || (x !== null && x !== undefined));
   return { real: true, pais: pais, args: sinHuecos };
 }
 
@@ -501,7 +504,7 @@ function separarSinDividendos_(args) {
     limpios.shift();
   }
   const sinHuecos = limpios.filter((x, i) =>
-    i === 0 || (x !== "" && x !== null && x !== undefined));
+    i === 0 || (x !== null && x !== undefined));
   return { sinDiv: sinDiv, args: sinHuecos };
 }
 
@@ -521,11 +524,17 @@ function separarDivisa_(args) {
     return t.replace(sufijo, "");
   });
   // Si la opción era solo la divisa, los demás argumentos avanzan un puesto
-  if (limpios[0] === undefined && divisa) limpios.shift();
+  if (limpios[0] === undefined && divisa &&
+      limpios.slice(1).some(x => x !== null && x !== undefined)) {
+    limpios.shift();
+  }
+  const sinHuecos = limpios.filter((x, i) =>
+    i === 0 || (x !== null && x !== undefined));
+  const primerVacio = sinHuecos[1] === "";
   // Se quitan los huecos antes de recortar, para no perder ninguna fecha
-  const resto = limpios.slice(1).filter(x => x !== "" && x !== null && x !== undefined);
+  const resto = sinHuecos.slice(1).filter(x => x !== "");
   if (resto.length > 2) throw new Error("Sobran argumentos en la fórmula");
-  return { divisa: divisa, args: [limpios[0]].concat(resto) };
+  return { divisa: divisa, args: [sinHuecos[0]].concat(resto), primerVacio: primerVacio };
 }
 
 /**
@@ -539,7 +548,7 @@ function unir_(opcion, parametro) {
 
   const o = limpiar(opcion);
   const admitePeriodo = /^(RENTABILIDAD(_ANUALIZAD[OA])?|ANUALIZAD[OA]|(MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|MAX_FECHA|MIN_FECHA|MAX|MIN|DIVIDENDOS_SOBRE_COMPRA|TABLA_DIVIDENDOS|TABLA_YIELD|TABLA|GRAFICA|VOLATILIDAD|CONCENTRACION|POSICION|SECTOR|PORCENTAJE_SECTOR|DIVIDENDOS|YIELD|CIERRE)$/.test(o);
-  const esAnio = /^((?:RENTABILIDAD(?:_ANUALIZAD[OA])?|TABLA_DIVIDENDOS)_)?(19|20)\d{2}$/.test(o);
+  const esAnio = /^(?:(?:RENTABILIDAD(?:_ANUALIZAD[OA])?|ANUALIZAD[OA]|(?:MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|MAX_FECHA|MIN_FECHA|MAX|MIN|DIVIDENDOS(?:_SOBRE_COMPRA)?|TABLA_DIVIDENDOS|GRAFICA|VOLATILIDAD)_)?(19|20)\d{2}$/.test(o);
   if (parametro === "") return admitePeriodo || esAnio ? "" : null;
 
   const p = limpiar(parametro);
@@ -594,6 +603,9 @@ function rango_(codigo, texto, a1, a2) {
   const fin = limite_(b, true);
   if (!fin) return null;
   const duracion = typeof a === "string" && esPeriodo_(limpiar(a));
+  if (/^TABLA/.test(metrica) && typeof a === "string" && limpiar(a) === "YTD") {
+    throw new Error('En "tabla", indica una frecuencia como "1a", "6m" o "3m"');
+  }
   const hoy = hoyISO_();
   let ini;
   if (duracion) {
@@ -603,15 +615,16 @@ function rango_(codigo, texto, a1, a2) {
     ini = limite_(a, false);
   }
   if (!ini) return null;
-  if (fin.f !== "9999-12-31" && fin.f > hoy && !fin.natural) throw new Error("Fecha futura: " + fin.f);
-  if (fin.f !== "9999-12-31" && fin.f.slice(0, 4) > hoy.slice(0, 4)) {
-    throw new Error("Año futuro: " + fin.f.slice(0, 4));
+  if (fin.natural) {
+    if (limite_(b, false).f >= hoy) throw new Error("Periodo futuro: " + b);
+  } else if (fin.f !== "9999-12-31" && fin.f > hoy) {
+    throw new Error("Fecha futura: " + fin.f);
   }
   if (ini.f >= hoy || ini.f >= fin.f) {
     throw new Error("El inicio debe ser anterior al final");
   }
 
-  if (metrica === "GRAFICA") return columnaPrecios_(codigo, ini.f, fin.f);
+  if (metrica === "GRAFICA") return columnaPrecios_(codigo, ini.f, fin.f, true);
   if (metrica === "VOLATILIDAD") return volatilidad_(codigo, ini.f, fin.f, SIN_DIVIDENDOS_);
   if (metrica === "TABLA_DIVIDENDOS") {
     // Como "dividendos": el del día de partida no cuenta
@@ -676,7 +689,11 @@ function periodo_(codigo, texto) {
   // Sin espacios ni tildes: "Caída_desde_máximo" = "CAIDA_DESDE_MAXIMO"
   let t = texto.replace(/\s+/g, "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
-  if (t === "INICIO" && !SIN_DIVIDENDOS_) return tabla_(codigo, "", "");
+  if (t === "INICIO") {
+    return SIN_DIVIDENDOS_
+      ? inicio_(codigo, "RENTABILIDAD", true)
+      : tabla_(codigo, "", "");
+  }
 
   const cn = t.match(/^CONCENTRACION(?:_(\d+))?$/);
   if (cn) return concentracion_(codigo, cn[1] ? Number(cn[1]) : 10);
@@ -720,6 +737,7 @@ function periodo_(codigo, texto) {
 
   const c = t.match(/^((?:19|20)\d{2}(?:[_-](?:\d{1,2}|[1-4][TQ]|[TQ][1-4]))?)_CIERRE$/);
   if (c) return cierre_(codigo, c[1]);
+  if (/_CIERRE$/.test(t)) throw new Error('"cierre" solo admite un año, trimestre o mes');
 
   // Admite la grafía DRAWDAWN. Los drawdown van antes que MAX en el patrón.
   const e = t.match(/^((?:MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|MAX_FECHA|MIN_FECHA|MAX|MIN)(?:_(.+))?$/);
@@ -1024,6 +1042,7 @@ function cierresPorPeriodo_(codigo, periodo, ini, fin) {
 function resumen_(codigo, periodo, sinDiv, ini, fin) {
   const quitarDiv = Boolean(sinDiv || SIN_DIVIDENDOS_);
   if (quitarDiv) SIN_DIVIDENDOS_USADO_ = true;
+  if (REAL_) REAL_USADO_ = true;
 
   const cierres = cierresPorPeriodo_(codigo, periodo, ini, fin);
   const pagos = !quitarDiv && cierres.length > 1
@@ -1160,7 +1179,7 @@ function volatilidadPeriodo_(codigo, periodo, sinDiv) {
     return volatilidad_(codigo, inicioPeriodo_(fin, periodo), "9999-12-31", sinDiv);
   }
   const ini = limite_(periodo, false);
-  if (!ini) throw new Error("Periodo de volatilidad no válido: " + periodo);
+  if (!ini || !ini.natural) throw new Error("Periodo de volatilidad no válido: " + periodo);
   if (ini.f >= hoyISO_()) throw new Error("Periodo futuro: " + periodo);
   return volatilidad_(codigo, ini.f, limite_(periodo, true).f, sinDiv);
 }
@@ -1463,12 +1482,13 @@ function volumen_(codigo) {
 /** Precios de un periodo ("5A", "YTD", "2024"...). Sin periodo, todos. */
 function grafica_(codigo, periodo) {
   const r = intervalo_(codigo, periodo);
-  return columnaPrecios_(codigo, r.ini, r.fin);
+  return columnaPrecios_(codigo, r.ini, r.fin, !r.completo);
 }
 
 /** Una columna de precios, para dibujarla con SPARKLINE. */
-function columnaPrecios_(codigo, desde, hasta) {
-  const filas = serie_(codigo, desde, hasta).map(d => [d.p]);
+function columnaPrecios_(codigo, desde, hasta, conBase) {
+  const datos = conBase ? serieConBase_(codigo, desde, hasta) : serie_(codigo, desde, hasta);
+  const filas = datos.map(d => [d.p]);
   if (!filas.length) throw new Error("Sin datos para " + codigo + " en ese periodo");
   return filas;
 }
@@ -1762,7 +1782,10 @@ function ipcaEurostat_(pais) {
   if (estado !== 200) throw new Error("Eurostat no responde (HTTP " + estado + ")");
 
   const datos = JSON.parse(resp.getContentText());
-  const meses = datos.dimension.time.category.index;
+  const meses = datos && datos.dimension && datos.dimension.time &&
+    datos.dimension.time.category && datos.dimension.time.category.index;
+  if (!meses || !datos.value) throw new Error("Eurostat ha devuelto una respuesta inesperada");
+
   const indices = {};
   Object.keys(meses).forEach(mes => {
     const v = datos.value[meses[mes]];
@@ -1868,7 +1891,10 @@ function porEuro_(divisa, hasta) {
   if (estado !== 200) throw new Error("Eurostat no responde (HTTP " + estado + ")");
 
   const datos = JSON.parse(resp.getContentText());
-  const dias = datos.dimension.time.category.index;
+  const dias = datos && datos.dimension && datos.dimension.time &&
+    datos.dimension.time.category && datos.dimension.time.category.index;
+  if (!dias || !datos.value) throw new Error("Eurostat ha devuelto una respuesta inesperada");
+
   const tipos = {};
   Object.keys(dias).forEach(f => {
     const v = datos.value[dias[f]];
@@ -2143,6 +2169,7 @@ function paginaYahoo_(codigo) {
 
   const texto = resp.getContentText()
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
   if (texto.length < 100000) cache.put(clave, texto, 900);
@@ -2215,10 +2242,12 @@ function darFormato_(celda, formula, tope) {
   if (/^\s*gr[aá]fica/i.test(String(valorArgumento_(hoja, args[0])))) return;
   const sinReal = separarReal_([1, 2, 3, 4, 5].map(i => valorArgumento_(hoja, args[i]))).args;
   const sinDiv = separarSinDividendos_(sinReal);
-  const usados = separarDivisa_(sinDiv.args).args
-    .filter(x => x !== "" && x !== undefined);
-  // Si el 2.º argumento apunta a una celda vacía, CT devuelve "" (no hay nada que formatear)
-  if (args.length > 1 && !usados.length && !sinDiv.sinDiv) return;
+  const sinDivisa = separarDivisa_(sinDiv.args);
+  const usados = sinDivisa.args.filter(x => x !== "" && x !== undefined);
+  // Si el 2.º argumento o el "cuándo" apunta a una celda vacía, CT devuelve "" (no hay nada que formatear)
+  if (args.length > 1 && !usados.length && !sinDiv.sinDiv &&
+      (!sinDivisa.divisa || sinDivisa.args[0] === "")) return;
+  if (sinDivisa.primerVacio && admitePeriodo_(usados[0])) return;
   const tipo = tipoResultado_(usados.length ? usados[0] : undefined, usados[1], sinDiv.sinDiv);
   if (!tipo) return;
 
@@ -2458,11 +2487,12 @@ function conEnlace_(formula, celda) {
   }
 
   return "=LET(t" + sep + " CT(" + arg + sep + ' "holdings")' + sep +
-    " s" + sep + " INDEX(t" + sep + "0" + sep + "1)" + sep +
+    " IF(COLUMNS(t)<3" + sep + " t" + sep +
+    " LET(s" + sep + " INDEX(t" + sep + "0" + sep + "1)" + sep +
     " HSTACK(ARRAYFORMULA(IF(s" + '="Símbolo"' + sep + ' "Símbolo"' + sep +
     ' IF(s=""' + sep + ' ""' + sep +
     " HYPERLINK(" + url + "&ENCODEURL(s)" + sep + " s))))" + sep +
-    " CHOOSECOLS(t" + sep + "2" + sep + "3)))";
+    " CHOOSECOLS(t" + sep + "2" + sep + "3)))))";
 }
 
 /** Comprueba que el argumento capturado no se sale de su función. */
