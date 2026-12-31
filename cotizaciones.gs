@@ -158,7 +158,9 @@
  *    =CT("IVV"; "rentabilidad_sin_dividendos"; "2024")
  *
  *  DESCONTANDO LA INFLACIÓN: "_real" pegado al dato (rentabilidades y "tabla").
- *  Usa la de España salvo que añadas otro país ("DE", "FR", "EUROZONA"...).
+ *  Sin país (o con "ES") usa el IPC de España del INE, desde 1961: los datos
+ *  anteriores a 2002 van guardados en el script y el resto se descarga. Con
+ *  otro país ("DE", "FR", "EUROZONA"...) usa el IPCA de Eurostat.
  *    =CT("IVV"; "rentabilidad_real"; "2024"; "EUR")
  *    =CT("IVV"; "rentabilidad_anualizada_real"; "5a"; "EUR"; "DE")
  *  Si el activo cotiza en otra moneda, pon "EUR": si no, mezclarías una
@@ -188,9 +190,12 @@
  *  - El formato de la celda se pone al escribir la fórmula; puedes cambiarlo.
  *  - En ETF "swap" (sintéticos), la cartera puede no coincidir con el índice.
  *  - Algunas ampliaciones con derechos (scrip) pueden no estar ajustadas.
- *  - Yahoo no tiene tipos de cambio muy antiguos, y el que da no es el
- *    oficial del BCE.
- *  - La inflación es el IPCA de Eurostat, calculado por meses completos.
+ *  - El tipo de cambio es el de Yahoo (no es el oficial del BCE). Para las
+ *    fechas anteriores a las suyas se usa el diario de Eurostat: ECU hasta
+ *    1998 y euro desde 1999, a partir de julio de 1974.
+ *  - La inflación se calcula por meses completos: IPC del INE para España
+ *    (desde 1961) e IPCA de Eurostat para el resto (suele empezar en 1996).
+ *    Si no hay dato, "_real" queda en blanco.
  */
 
 
@@ -215,24 +220,33 @@ function COTIZACIONES(codigo, opcion, dato1, dato2, dato3, dato4) {
   // El "cuándo" apunta a una celda vacía: en blanco, no otra cifra
   if (dato1 === "" && admitePeriodo_(opcion)) return "";
 
-  const pedido = separarReal_([opcion, dato1, dato2, dato3, dato4]);
-  REAL_ = pedido.real;
-  PAIS_ = pedido.pais;
-  REAL_USADO_ = false;
+  try {
+    const pedido = separarReal_([opcion, dato1, dato2, dato3, dato4]);
+    REAL_ = pedido.real;
+    PAIS_ = pedido.pais;
+    REAL_USADO_ = false;
 
-  const sinDiv = separarSinDividendos_(pedido.args);
-  SIN_DIVIDENDOS_ = sinDiv.sinDiv;
-  SIN_DIVIDENDOS_USADO_ = false;
+    const sinDiv = separarSinDividendos_(pedido.args);
+    SIN_DIVIDENDOS_ = sinDiv.sinDiv;
+    SIN_DIVIDENDOS_USADO_ = false;
 
-  const resultado = calcular_.apply(null, [codigo].concat(sinDiv.args));
-  // Mejor un error que dar como real una cifra sin descontar la inflación
-  if (REAL_ && !REAL_USADO_ && resultado !== "") {
-    throw new Error('"_REAL" solo sirve para rentabilidades y tablas');
+    const resultado = calcular_.apply(null, [codigo].concat(sinDiv.args));
+    // Mejor un error que dar como real una cifra sin descontar la inflación
+    if (REAL_ && !REAL_USADO_ && resultado !== "") {
+      throw new Error('"_REAL" solo sirve para rentabilidades y tablas');
+    }
+    if (SIN_DIVIDENDOS_ && !SIN_DIVIDENDOS_USADO_ && resultado !== "") {
+      throw new Error('"sin_dividendos" solo sirve para rentabilidades, riesgo y "tabla"');
+    }
+    return resultado;
+  } finally {
+    DIVISA_ = "";
+    REAL_ = false;
+    PAIS_ = "ES";
+    REAL_USADO_ = false;
+    SIN_DIVIDENDOS_ = false;
+    SIN_DIVIDENDOS_USADO_ = false;
   }
-  if (SIN_DIVIDENDOS_ && !SIN_DIVIDENDOS_USADO_ && resultado !== "") {
-    throw new Error('"sin_dividendos" solo sirve para rentabilidades, riesgo y "tabla"');
-  }
-  return resultado;
 }
 
 /**
@@ -258,13 +272,14 @@ function CT(codigo, opcion, dato1, dato2, dato3, dato4) {
  */
 function onEdit(e) {
   if (!e || !e.range) return;
+  const tope = Date.now() + 20000; // margen de seguridad bajo el límite de 30 s
   e.range.getFormulas().forEach((fila, i) => fila.forEach((formula, j) => {
     if (!formula) return;
     const celda = e.range.getCell(i + 1, j + 1);
     const nueva = conEnlace_(formula, celda);
     if (nueva) celda.setFormula(nueva);
     try {
-      darFormato_(celda, formula);
+      darFormato_(celda, formula, tope);
     } catch (err) {
       console.log("Sin formato: " + err); // el formato nunca debe estorbar
     }
@@ -291,7 +306,10 @@ const MONEDAS_ = "EUR|USD|GBP|JPY|CHF|CAD|AUD|NZD|SEK|NOK|DKK|HKD|SGD|CNY|INR|" 
 const PAISES_ = ("AT BE BG HR CY CZ DK EE FI FR DE EL HU IE IT LV LT LU MT NL PL PT RO " +
   "SK SI ES SE IS NO CH UK US RS MK ME AL TR XK " +
   "EA EA19 EA20 EA21 EU EU27_2020 EEA").split(" ");
-const ALIAS_PAIS_ = { GR: "EL", GB: "UK", EUROZONA: "EA", EZ: "EA", UE: "EU" };
+const ALIAS_PAIS_ = {
+  GR: "EL", GB: "UK", EUROZONA: "EA", EZ: "EA", UE: "EU",
+  USA: "US", ESPAÑA: "ES", ESPANA: "ES"
+};
 /** "YTD" o número (opcional) + días, semanas, meses o años. */
 const UNIDADES_ = /^(\d*)(ANOS|ANO|A|YRS|YR|Y|MESES|MES|M|SEMANAS|SEMANA|SEM|S|W|DIAS|DIA|D)$/;
 /** Clases de activo: campo de Yahoo, nombre y formas de pedirlo. */
@@ -356,9 +374,7 @@ function calcular_(codigo, opcion, fecha1, fecha2, extra, extra2) {
   if (opcion === undefined) return tabla_(codigo, "", "");
 
   // Celda de fecha vacía: no devolver nada (evita volcar el histórico por error)
-  if (opcion === "" || opcion === null) {
-    return fecha1 ? tabla_(codigo, "", fecha1) : "";
-  }
+  if (opcion === "" || opcion === null) return "";
 
   // Una fecha que viene de una celda se pasa a texto "aaaa-mm-dd"
   const esCeldaFecha = Object.prototype.toString.call(opcion) === "[object Date]";
@@ -522,24 +538,29 @@ function unir_(opcion, parametro) {
   if (typeof parametro !== "string" && typeof parametro !== "number") return null;
 
   const o = limpiar(opcion);
-  const admitePeriodo = /^(RENTABILIDAD(_ANUALIZAD[OA])?|(MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|MAX_FECHA|MIN_FECHA|MAX|MIN|DIVIDENDOS_SOBRE_COMPRA|TABLA_DIVIDENDOS|TABLA_YIELD|TABLA|GRAFICA|VOLATILIDAD|CONCENTRACION|POSICION|SECTOR|PORCENTAJE_SECTOR|DIVIDENDOS|YIELD|CIERRE)$/.test(o);
+  const admitePeriodo = /^(RENTABILIDAD(_ANUALIZAD[OA])?|ANUALIZAD[OA]|(MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|MAX_FECHA|MIN_FECHA|MAX|MIN|DIVIDENDOS_SOBRE_COMPRA|TABLA_DIVIDENDOS|TABLA_YIELD|TABLA|GRAFICA|VOLATILIDAD|CONCENTRACION|POSICION|SECTOR|PORCENTAJE_SECTOR|DIVIDENDOS|YIELD|CIERRE)$/.test(o);
   const esAnio = /^((?:RENTABILIDAD(?:_ANUALIZAD[OA])?|TABLA_DIVIDENDOS)_)?(19|20)\d{2}$/.test(o);
   if (parametro === "") return admitePeriodo || esAnio ? "" : null;
 
   const p = limpiar(parametro);
   // ("RENTABILIDAD"; "INICIO"), ("TABLA_DIVIDENDOS"; "INICIO"), ("FECHA"; "INICIO")...
-  if (p === "INICIO" && /^(MAX|MIN|MAX_FECHA|MIN_FECHA|(MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|DIVIDENDOS|DIVIDENDOS_SOBRE_COMPRA|TABLA_DIVIDENDOS|GRAFICA|VOLATILIDAD|FECHA|ANUALIZADA|RENTABILIDAD(_ANUALIZADA)?)$/.test(o)) {
+  if (p === "INICIO" && /^(MAX|MIN|MAX_FECHA|MIN_FECHA|(MAXIMO|MAX)_DRAWD[OA]WN|DRAWD[OA]WN_ACTUAL|DIVIDENDOS|DIVIDENDOS_SOBRE_COMPRA|TABLA_DIVIDENDOS|GRAFICA|VOLATILIDAD|FECHA|ANUALIZAD[OA]|RENTABILIDAD(_ANUALIZAD[OA])?)$/.test(o)) {
     return o + "_INICIO";
   }
 
   // Año + trimestre o mes: ("2022"; "3T") o ("2022"; 8)
   const mes = /^(0?[1-9]|1[0-2])$/.test(p);
-  if (esAnio && (mes || /^([1-4][TQ]|[TQ][1-4])$/.test(p))) return o + "_" + p;
-  if (mes && /^(19|20)\d{2}_CIERRE$/.test(o)) return o.replace("_CIERRE", "_" + p + "_CIERRE");
+  const trimestre = /^([1-4][TQ]|[TQ][1-4])$/.test(p);
+  if (esAnio && (mes || trimestre)) return o + "_" + p;
+  if ((mes || trimestre) && /^(19|20)\d{2}_CIERRE$/.test(o)) {
+    return o.replace("_CIERRE", "_" + p + "_CIERRE");
+  }
   const esPeriodo = /^(YTD|MES|(19|20)\d{2}([_-](\d{1,2}|[1-4][TQ]|[TQ][1-4]))?|\d*(ANOS|ANO|A|YRS|YR|Y|MESES|MES|M|SEMANAS|SEMANA|SEM|S|W|DIAS|DIA|D)|\d{1,3})$/.test(p);
   if (!admitePeriodo || !esPeriodo) return null;
 
-  return o === "CIERRE" ? p + "_CIERRE" : o + "_" + p;
+  if (o === "CIERRE") return p + "_CIERRE";
+  if (/^ANUALIZAD[OA]$/.test(o)) return "RENTABILIDAD_ANUALIZADA_" + p;
+  return o + "_" + p;
 }
 
 /**
@@ -708,8 +729,11 @@ function periodo_(codigo, texto) {
     return extremo_(codigo, tipo, e[2], SIN_DIVIDENDOS_);
   }
 
-  const ini = t.match(/^(FECHA|ANUALIZADA|RENTABILIDAD|RENTABILIDAD_ANUALIZADA)_INICIO$/);
-  if (ini) return inicio_(codigo, ini[1], SIN_DIVIDENDOS_);
+  const ini = t.match(/^(FECHA|ANUALIZAD[OA]|RENTABILIDAD|RENTABILIDAD_ANUALIZAD[OA])_INICIO$/);
+  if (ini) {
+    const tipoIni = /ANUALIZAD/.test(ini[1]) ? "RENTABILIDAD_ANUALIZADA" : ini[1];
+    return inicio_(codigo, tipoIni, SIN_DIVIDENDOS_);
+  }
 
   const dp = t.match(/^(DIVIDENDOS_SOBRE_COMPRA|DIVIDENDOS)_(.+)$/);
   if (dp) return dividendosPeriodo_(codigo, dp[2], dp[1] !== "DIVIDENDOS");
@@ -717,10 +741,10 @@ function periodo_(codigo, texto) {
   const dv = t.match(/^YIELD_((?:19|20)\d{2})$/);
   if (dv) return yieldAnual_(codigo, Number(dv[1]));
 
-  // Prefijos "RENTABILIDAD_" y "RENTABILIDAD_ANUALIZADA_"
-  const pre = t.match(/^RENTABILIDAD(_ANUALIZAD[OA])?_(.+)$/);
-  const anualizar = Boolean(pre && pre[1]);
-  if (pre) t = pre[2];
+  // Prefijos "RENTABILIDAD_", "RENTABILIDAD_ANUALIZADA_" y "ANUALIZADA_"
+  const pre = t.match(/^(?:RENTABILIDAD(_ANUALIZAD[OA])?|(ANUALIZAD[OA]))_(.+)$/);
+  const anualizar = Boolean(pre && (pre[1] || pre[2]));
+  if (pre) t = pre[3];
   if (/_ANUALIZAD[OA]$/.test(t)) {
     throw new Error('Escríbelo como "rentabilidad_anualizada_' + (SIN_DIVIDENDOS_ ? "sin_dividendos_" : "") +
       t.replace(/_ANUALIZAD[OA]$/, "").toLowerCase() + '"');
@@ -992,6 +1016,7 @@ function cierresPorPeriodo_(codigo, periodo, ini, fin) {
   const porGrupo = new Map();
   datos.forEach(d => porGrupo.set(grupo(d.f), d));
   const cierres = Array.from(porGrupo.values()).reverse();
+  cierres.dividendos = (datos.eventos || []).filter(ev => ev.tipo === "DIV");
   return cierres;
 }
 
@@ -1002,7 +1027,7 @@ function resumen_(codigo, periodo, sinDiv, ini, fin) {
 
   const cierres = cierresPorPeriodo_(codigo, periodo, ini, fin);
   const pagos = !quitarDiv && cierres.length > 1
-    ? listaDividendos_(codigo, cierres[cierres.length - 1].f, cierres[0].f)
+    ? cierres.dividendos
     : [];
 
   const divs = cierres.map((d, i) => {
@@ -1248,9 +1273,7 @@ function tablaDividendos_(codigo, desde, hasta) {
  */
 function tablaYield_(codigo, periodo, ini, fin) {
   const cierres = cierresPorPeriodo_(codigo, periodo, ini, fin);
-  const pagos = cierres.length > 1
-    ? listaDividendos_(codigo, cierres[cierres.length - 1].f, cierres[0].f)
-    : [];
+  const pagos = cierres.length > 1 ? cierres.dividendos : [];
 
   const zona = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
   const filas = cierres.map((d, i) => {
@@ -1280,16 +1303,23 @@ function listaDividendos_(codigo, desde, hasta) {
   const tope = Math.floor(Date.now() / 1000) + 86400;
   const r = descargarConCache_(codigo, p1, Math.min(Date.parse(hasta) / 1000 + 2 * 86400, tope));
 
+  const divs = Object.values((r.events || {}).dividends || {});
+  if (!divs.length) return [];
+
   const desfase = (r.meta.gmtoffset || 0) + 7200;
-  const cambiar = DIVISA_ ? cambio_(r.meta.currency, desde, hasta) : () => 1;
-  return Object.values((r.events || {}).dividends || {}).reduce((lista, d) => {
+  const enRango = divs.reduce((lista, d) => {
     const f = new Date((d.date + desfase) * 1000).toISOString().slice(0, 10);
-    if (f < desde || f > hasta) return lista;
-    const tipo = cambiar(f);
-    if (tipo === null) throw new Error("Sin tipo de cambio a " + DIVISA_ + " en " + f);
-    lista.push({ f: f, importe: d.amount * tipo });
+    if (f >= desde && f <= hasta) lista.push({ f: f, importe: d.amount });
     return lista;
   }, []);
+  if (!enRango.length || !DIVISA_) return enRango;
+
+  const cambiar = cambio_(r.meta.currency, desde, hasta);
+  return enRango.map(d => {
+    const tipo = cambiar(d.f);
+    if (tipo === null) throw new Error("Sin tipo de cambio a " + DIVISA_ + " en " + d.f);
+    return { f: d.f, importe: d.importe * tipo };
+  });
 }
 
 
@@ -1347,8 +1377,8 @@ function per_(codigo) {
   let per = dato && typeof dato.raw === "number" ? dato.raw : null;
   if (per === null) {
     const m = paginaYahoo_(codigo).match(
-      /(?:PE Ratio \(TTM\)|precio\/(?:utilidad|beneficios?) \((?:TTM|TMTM)\))\s*(\d+(?:\.\d+)?)/i);
-    if (m) per = Number(m[1]);
+      /(?:PE Ratio \(TTM\)|precio\/(?:utilidad|beneficios?) \((?:TTM|TMTM)\))\s*(\d[\d,]*(?:\.\d+)?)/i);
+    if (m) per = Number(m[1].replace(/,/g, ""));
   }
   if (per === null) {
     throw new Error("Yahoo no publica el PER de " + codigo + " (no existe si hay pérdidas)");
@@ -1506,7 +1536,7 @@ function holdings_(codigo) {
   const tabla = [["Símbolo", "Nombre", "Peso"]].concat(lista.map(h => [
     h.symbol || "",
     h.holdingName || "",
-    h.holdingPercent ? h.holdingPercent.raw : ""
+    h.holdingPercent && typeof h.holdingPercent.raw === "number" ? h.holdingPercent.raw : ""
   ]));
   return tabla;
 }
@@ -1514,7 +1544,7 @@ function holdings_(codigo) {
 /** Nombre de la posición n por peso. Vacío si no existe. */
 function posicion_(codigo, n) {
   if (n < 1 || n > 10) return "";
-  const filas = holdings_(codigo).slice(1).sort((a, b) => b[2] - a[2]);
+  const filas = holdings_(codigo).slice(1).sort((a, b) => Number(b[2] || 0) - Number(a[2] || 0));
   return filas[n - 1] ? filas[n - 1][1] : "";
 }
 
@@ -1589,13 +1619,140 @@ function reparto_(codigo, campo, nombres) {
  *  6. INFLACIÓN Y DIVISAS
  * ========================================================================== */
 
-/** IPCA mensual de un país: {"2024-01": índice}. Caché de 6 h. */
+/** Índice de precios mensual de un país: {"2024-01": índice}. Caché de 6 h. */
 function indices_(pais) {
   const cache = CacheService.getScriptCache();
-  const clave = "ipc|" + pais;
+  const clave = pais === "ES" ? "ipc|ine2" : "ipc|" + pais;
   const guardado = cache.get(clave);
   if (guardado) return JSON.parse(guardado);
 
+  const indices = pais === "ES" ? ipcINE_() : ipcaEurostat_(pais);
+  if (Object.keys(indices).length) cache.put(clave, JSON.stringify(indices), 21600);
+  return indices;
+}
+
+/**
+ * IPC de España (INE): serie IPC290751 (o tabla 76125 como respaldo) desde 2002
+ * y, para lo anterior, los datos guardados en IPC_HISTORICO_.
+ */
+function ipcINE_() {
+  const sirve = serie => {
+    const partes = String(serie.Nombre || "").toLowerCase().split(".").map(x => x.trim());
+    return partes.indexOf("índice general") > -1 && partes.indexOf("índice") > -1;
+  };
+  let indices = serieINE_("IPC290751", sirve);
+  if (!indices || !indices["2002-01"]) {
+    indices = tablaINE_("76125", sirve);
+  }
+  const primero = Object.keys(indices).sort()[0];
+  if (!primero) throw new Error("No se ha encontrado el IPC en el INE");
+
+  const historico = {};
+  Object.keys(IPC_HISTORICO_).forEach(anio => {
+    IPC_HISTORICO_[anio].split(" ").forEach((v, i) => {
+      historico[anio + "-" + ("0" + (12 - i)).slice(-2)] = Number(v);
+    });
+  });
+  if (!historico[primero]) throw new Error("La tabla del INE ya no enlaza con el IPC guardado");
+
+  // Se enlaza por el primer mes común, por si el INE cambia la base
+  const factor = indices[primero] / historico[primero];
+  Object.keys(historico).filter(m => m < primero)
+    .forEach(m => indices[m] = historico[m] * factor);
+  return indices;
+}
+
+/**
+ * IPC general nacional del INE (tabla 50902), base 2025 = 100.
+ * Una línea por año, con los meses de DICIEMBRE a ENERO.
+ */
+const IPC_HISTORICO_ = {
+  2002: "61.148 60.946 60.851 60.255 60.03 59.858 60.277 60.274 60.058 59.253 58.768 58.717",
+  2001: "58.7757592 58.56336012 58.6071272 58.66762876 58.67578145 58.53418207 58.39086633 58.19477263 57.97550813 57.67600398 57.43399776 57.24605675",
+  2000: "57.22588957 57.02850861 56.88690922 56.74187713 56.59555776 56.3591297 56.01886209 55.849801 55.75711777 55.52626786 55.30700336 55.22890915",
+  1999: "55.04783358 54.80067829 54.71271503 54.73331131 54.62818449 54.39647641 54.1617647 54.15017929 54.15189565 53.95236925 53.71551209 53.6837595",
+  1998: "53.48723672 53.33963009 53.38768806 53.38296808 53.34349189 53.20103433 53.00536972 52.9710426 52.90195926 52.7710871 52.74662903 52.87020667",
+  1997: "52.74577085 52.60588782 52.50161918 52.52092819 52.2621875 52.03262486 51.93736709 51.93908345 51.86356377 51.84468386 51.81893851 51.85412382",
+  1996: "51.70394265 51.55118695 51.54818333 51.47781272 51.35251872 51.20748662 51.13926147 51.18217037 51.00624386 50.71832511 50.53896589 50.4016574",
+  1995: "50.09528782 49.93395034 49.80179091 49.70910768 49.51430125 49.37484731 49.36712371 49.320353 49.30061491 49.04058695 48.75653 48.51881467",
+  1994: "48.02107138 47.80995957 47.72714538 47.62373492 47.47913191 47.17447869 46.99039949 46.93976698 46.84408013 46.66043002 46.50681614 46.49008166",
+  1993: "46.02494914 45.80740099 45.73059405 45.56067479 45.30450863 45.03504071 44.87456141 44.76342735 44.64027879 44.44547237 44.28971304 44.2755531",
+  1992: "43.8644858 43.73318455 43.70529376 43.67911933 43.32168816 42.93035895 42.7913341 42.79948679 42.68792364 42.73383616 42.5797932 42.2978817",
+  1991: "41.63794274 41.61520102 41.55212494 41.29252606 40.95783661 40.80636818 40.30605035 40.19019631 40.07648771 39.98981172 39.86022683 39.91600841",
+  1990: "39.45688313 39.359909 39.3993852 39.05268125 38.64590483 38.47727284 37.96708596 37.85037374 37.85337737 37.76755956 37.62982198 37.39253573",
+  1989: "37.03210094 36.88835611 36.82871273 36.68067701 36.29664231 36.21339904 35.63498701 35.44189694 35.39169352 35.29686484 35.07288036 35.04799319",
+  1988: "34.64550767 34.37217795 34.39148695 34.35286894 34.05379387 33.72039169 33.2810045 33.15227779 33.15399415 33.26984819 33.0304165 32.9403078",
+  1987: "32.73262871 32.61591648 32.69100707 32.497917 32.20098738 32.21514732 31.89204327 31.88431966 31.92379586 31.8517089 31.6676297 31.53332482",
+  1986: "31.29346405 31.16044644 31.23210431 31.11582118 30.79700802 30.70990295 30.4061079 30.12934547 30.04567311 29.97272797 29.87189204 29.73930353",
+  1985: "28.90815805 28.78887129 28.56874861 28.42242925 28.11391423 28.0718635 27.91310055 27.96072944 27.87319527 27.58870923 27.41793179 27.22055083",
+  1984: "26.72280754 26.54301923 26.40742709 26.24909324 26.19588619 26.01523971 25.62176505 25.44154765 25.30466825 25.18581058 24.98456782 24.89016823",
+  1983: "24.51042443 24.13582969 23.8925362 23.57286486 23.38578204 23.07597975 22.99402374 22.86014796 22.76574837 22.45723335 22.32164121 22.21007806",
+  1982: "21.84106148 21.36563082 21.29611839 21.08500658 21.0605485 20.91551641 20.65033938 20.45381659 20.16203604 19.90029173 19.70677257 19.55444596",
+  1981: "19.15753859 18.87176529 18.70956963 18.50146144 18.35557117 18.13459031 17.78617 17.7707228 17.6883377 17.51412755 17.17214358 17.08546759",
+  1980: "16.74519998 16.51435007 16.34743443 16.21742045 16.04664301 15.86084746 15.6398666 15.400864 15.29487901 15.14855964 15.06746181 14.93401512",
+  1979: "14.53410413 14.32513777 14.29081064 14.10158237 13.91836135 13.78276921 13.49141775 13.37341826 13.21894621 13.02242343 12.88854764 12.78942807",
+  1978: "12.57359628 12.40539338 12.35132816 12.23933592 12.13935817 11.93124998 11.67808745 11.56137523 11.44680845 11.21080948 11.068781 10.96107965",
+  1977: "10.78901495 10.7044844 10.6186666 10.45604185 10.31229702 9.988334788 9.671237984 9.4082064 9.326679481 9.160192932 8.946077498 8.814347161",
+  1976: "8.53629746 8.448763295 8.29386215 8.180582642 8.029543298 7.962176318 7.913260167 7.962176318 7.613326925 7.462287581 7.293226497 7.211699579",
+  1975: "7.127169037 7.014318618 6.968835179 6.968835179 6.859846562 6.753861568 6.648305663 6.630283923 6.549615182 6.436335674 6.394714037 6.334212482",
+  1974: "6.246678316 6.162147775 5.996519403 5.933443314 5.841618258 5.746789579 5.679422599 5.654964523 5.58459392 5.464878077 5.348594945 5.330573205",
+  1973: "5.299249705 5.242180862 5.235744527 5.154217608 5.066683443 4.984727435 4.931949483 4.858146167 4.787775564 4.720837673 4.682219659 4.674925145",
+  1972: "4.640168932 4.604554541 4.597260028 4.565936527 4.502431349 4.456518821 4.396446355 4.386148218 4.364693765 4.364693765 4.322643039 4.326075751",
+  1971: "4.322643039 4.266861463 4.20979262 4.163880092 4.114963941 4.107669427 4.107669427 4.090505866 4.065618701 4.023138885 3.981088159 3.984091782",
+  1970: "3.942470145 3.93131383 3.921015693 3.882397679 3.864805028 3.804732562 3.734361958 3.72020202 3.744660095 3.724063821 3.695743944 3.709903883",
+  1969: "3.692311232 3.653693218 3.621511539 3.60778069 3.600915265 3.58975895 3.561868162 3.603918889 3.603918889 3.561868162 3.54041371 3.561868162",
+  1968: "3.570020854 3.546420957 3.523250148 3.512093833 3.517671991 3.515526545 3.5447046 3.534835552 3.546420957 3.515526545 3.479912155 3.479912155",
+  1967: "3.470043107 3.470043107 3.399243414 3.385512565 3.376072606 3.327585544 3.325440098 3.354618153 3.343032749 3.297120221 3.283389372 3.258073118",
+  1966: "3.256356762 3.235331399 3.179978912 3.160669905 3.170538953 3.164960796 3.166677152 3.160669905 3.115186466 3.085579322 3.085579322 3.088153857",
+  1965: "3.093732014 3.076139363 3.011346917 2.995470623 2.967150746 2.952132629 2.948270828 2.961572588 2.949558095 2.928103643 2.905361923 2.856445772",
+  1964: "2.828554984 2.795944217 2.732868127 2.688671956 2.662497524 2.621304976 2.565952489 2.532054454 2.525618119 2.51617816 2.508454557 2.506738201",
+  1963: "2.510600002 2.501160043 2.470265632 2.463400207 2.468978365 2.443662111 2.417916768 2.463400207 2.449669358 2.451385714 2.404615008 2.38573509",
+  1962: "2.380156932 2.350120699 2.2913355 2.269451959 2.255721109 2.261299267 2.261299267 2.249713863 2.221393986 2.190499574 2.171619657 2.161750608",
+  1961: "2.16561241 2.161750608 2.128710752 2.12055806 2.118841704 2.115408992 2.115408992 2.126994396 2.132572553 2.126994396 2.136434355 2.154027006"
+};
+
+/** Datos mensuales de una serie concreta del INE. null si cambia el código. */
+function serieINE_(codigo, sirve) {
+  const resp = UrlFetchApp.fetch(
+    "https://servicios.ine.es/wstempus/js/ES/DATOS_SERIE/" + codigo + "?det=0",
+    { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) return null;
+
+  const serie = JSON.parse(resp.getContentText());
+  if (!serie || !Array.isArray(serie.Data) || (sirve && !sirve(serie))) return null;
+
+  const indices = {};
+  serie.Data.forEach(d => {
+    if (d.Valor > 0 && d.FK_Periodo >= 1 && d.FK_Periodo <= 12) {
+      indices[d.Anyo + "-" + ("0" + d.FK_Periodo).slice(-2)] = d.Valor;
+    }
+  });
+  return indices;
+}
+
+/** Datos mensuales de la serie de una tabla del INE que cumpla la condición. */
+function tablaINE_(tabla, sirve) {
+  const resp = UrlFetchApp.fetch(
+    "https://servicios.ine.es/wstempus/js/ES/DATOS_TABLA/" + tabla + "?det=0",
+    { muteHttpExceptions: true });
+  const estado = resp.getResponseCode();
+  if (estado !== 200) throw new Error("El INE no responde (HTTP " + estado + ")");
+
+  const series = JSON.parse(resp.getContentText());
+  if (!Array.isArray(series)) throw new Error("El INE no devuelve la tabla " + tabla);
+  const serie = series.filter(sirve).sort((a, b) => b.Data.length - a.Data.length)[0];
+
+  const indices = {};
+  ((serie && serie.Data) || []).forEach(d => {
+    if (d.Valor > 0 && d.FK_Periodo >= 1 && d.FK_Periodo <= 12) {
+      indices[d.Anyo + "-" + ("0" + d.FK_Periodo).slice(-2)] = d.Valor;
+    }
+  });
+  return indices;
+}
+
+/** IPCA mensual de Eurostat para los demás países. */
+function ipcaEurostat_(pais) {
   const resp = UrlFetchApp.fetch(
     "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_minr" +
     "?format=JSON&freq=M&unit=I15&coicop18=TOTAL&geo=" + pais,
@@ -1611,7 +1768,6 @@ function indices_(pais) {
     const v = datos.value[meses[mes]];
     if (typeof v === "number") indices[mes.replace("M", "-").replace("--", "-")] = v;
   });
-  cache.put(clave, JSON.stringify(indices), 21600);
   return indices;
 }
 
@@ -1651,7 +1807,7 @@ function cambio_(origen, ini, fin) {
   if (base === DIVISA_) return () => factor;
 
   const desde = ini <= "1900-01-10" ? "1900-01-01" : restarDias_(ini, 10);
-  const tipos = serieYahoo_(base + DIVISA_ + "=X", desde, fin);
+  const tipos = tiposCambio_(base, DIVISA_, desde, fin);
   return fecha => {
     let a = 0, b = tipos.length; // búsqueda del último cambio <= fecha
     while (a < b) {
@@ -1662,6 +1818,65 @@ function cambio_(origen, ini, fin) {
     if (!t || Date.parse(fecha) - Date.parse(t.f) > 10 * 86400000) return null;
     return factor * t.p;
   };
+}
+
+/**
+ * Tipos diarios entre dos divisas: [{f, p}]. Los de Yahoo suelen empezar hacia
+ * 2003, así que lo anterior se completa con Eurostat.
+ */
+function tiposCambio_(origen, destino, ini, fin) {
+  let yahoo = [];
+  let fallo = null;
+  try {
+    yahoo = serieYahoo_(origen + destino + "=X", ini, fin);
+  } catch (err) {
+    fallo = err; // p. ej. un periodo entero anterior a sus datos
+  }
+  if (yahoo.length && yahoo[0].f <= restarDias_(ini, -7)) return yahoo;
+
+  const hoy = hoyISO_();
+  const corte = yahoo.length ? yahoo[0].f : fin < hoy ? fin : hoy;
+  const antiguos = cruceEurostat_(origen, destino, corte)
+    .filter(t => t.f >= ini && (!yahoo.length || t.f < corte));
+  if (!antiguos.length && fallo) throw fallo;
+  return antiguos.concat(yahoo);
+}
+
+/** Cambio de "origen" a "destino" hasta una fecha, cruzando ambos contra el euro. */
+function cruceEurostat_(origen, destino, hasta) {
+  const a = origen === "EUR" ? null : porEuro_(origen, hasta);
+  const b = destino === "EUR" ? null : porEuro_(destino, hasta);
+  return Object.keys(a || b).sort()
+    .filter(f => (!a || a[f]) && (!b || b[f]))
+    .map(f => ({ f: f, p: (b ? b[f] : 1) / (a ? a[f] : 1) }));
+}
+
+/** Unidades de una divisa por 1 ECU/euro, según Eurostat: {"1996-12-30": 1.25}. */
+function porEuro_(divisa, hasta) {
+  const cache = CacheService.getScriptCache();
+  const clave = "ecu|" + divisa + "|" + hasta;
+  const guardado = cache.get(clave);
+  if (guardado) return descomprimir_(guardado);
+
+  const resp = UrlFetchApp.fetch(
+    "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/ert_bil_eur_d" +
+    "?format=JSON&freq=D&statinfo=AVG&unit=NAC&currency=" + divisa +
+    "&sinceTimePeriod=1974-07-01&untilTimePeriod=" + hasta,
+    { muteHttpExceptions: true });
+  const estado = resp.getResponseCode();
+  if (estado === 400 || estado === 404) return {}; // divisa sin datos
+  if (estado !== 200) throw new Error("Eurostat no responde (HTTP " + estado + ")");
+
+  const datos = JSON.parse(resp.getContentText());
+  const dias = datos.dimension.time.category.index;
+  const tipos = {};
+  Object.keys(dias).forEach(f => {
+    const v = datos.value[dias[f]];
+    if (v > 0) tipos[f] = v;
+  });
+  const texto = comprimir_(tipos);
+  if (texto.length < 100000) cache.put(clave, texto, 21600);
+  return tipos;
 }
 
 /** Pasa una serie (precios y eventos con importe) a DIVISA_. Descarta las fechas sin tipo de cambio. */
@@ -1694,7 +1909,7 @@ function convertir_(datos, ini, fin) {
 /** "Desde el inicio" no puede empezar más tarde solo porque falte el cambio. */
 function exigirCompleta_(datos) {
   if (datos.recortado) {
-    throw new Error("Yahoo no tiene tipo de cambio para todo el histórico: indica fechas");
+    throw new Error("No hay tipo de cambio para todo el histórico: indica fechas");
   }
 }
 
@@ -1717,7 +1932,7 @@ function serieYahoo_(codigo, ini, fin) {
   const r = descargarConCache_(codigo, p1, p2);
 
   // Cálculo directo de la fecha local (formatDate fila a fila es demasiado lento).
-  // Las 2 h de margen absorben el cambio de horario de verano.
+  // Las 2 h de margen absorben el cambio de horario de verano en velas diarias.
   const meta = r.meta;
   const desfase = (meta.gmtoffset || 0) + 7200;
   const dia = ts => new Date((ts + desfase) * 1000).toISOString().slice(0, 10);
@@ -1732,11 +1947,22 @@ function serieYahoo_(codigo, ini, fin) {
   }
 
   // La cotización más reciente a veces solo está en la cabecera
-  if (meta.regularMarketTime && meta.regularMarketPrice != null) {
-    // En el último dato, cierre y ajustado coinciden
-    const f = dia(meta.regularMarketTime);
+  if (meta.regularMarketTime && meta.regularMarketPrice > 0) {
+    let f;
+    if (meta.exchangeTimezoneName) {
+      try {
+        f = Utilities.formatDate(
+          new Date(meta.regularMarketTime * 1000), meta.exchangeTimezoneName, "yyyy-MM-dd");
+      } catch (err) {
+        f = new Date((meta.regularMarketTime + (meta.gmtoffset || 0)) * 1000)
+          .toISOString().slice(0, 10);
+      }
+    } else {
+      f = new Date((meta.regularMarketTime + (meta.gmtoffset || 0)) * 1000)
+        .toISOString().slice(0, 10);
+    }
     const previo = mapa.get(f);
-    const factor = previo && previo[1] != null ? previo[1] / previo[0] : 1;
+    const factor = previo && previo[0] > 0 && previo[1] != null ? previo[1] / previo[0] : 1;
     mapa.set(f, [meta.regularMarketPrice,
       ajustados.length ? meta.regularMarketPrice * factor : null]);
   }
@@ -1854,16 +2080,24 @@ function descargarConCache_(codigo, desde, hasta) {
   const cache = CacheService.getScriptCache();
   const clave = ["yf", codigo, Math.floor(desde / 86400), Math.floor(hasta / 86400)].join("|");
   const guardado = cache.get(clave);
-  if (guardado) {
-    const zip = Utilities.newBlob(Utilities.base64Decode(guardado), "application/x-gzip");
-    return JSON.parse(Utilities.ungzip(zip).getDataAsString());
-  }
+  if (guardado) return descomprimir_(guardado);
 
   const r = descargar_(codigo, desde, hasta);
-  const texto = Utilities.base64Encode(
-    Utilities.gzip(Utilities.newBlob(JSON.stringify(r))).getBytes());
+  const texto = comprimir_(r);
   if (texto.length < 100000) cache.put(clave, texto, 900);
   return r;
+}
+
+/** Objeto -> texto comprimido, para que quepa en la caché. */
+function comprimir_(objeto) {
+  return Utilities.base64Encode(
+    Utilities.gzip(Utilities.newBlob(JSON.stringify(objeto))).getBytes());
+}
+
+/** El camino inverso de comprimir_. */
+function descomprimir_(texto) {
+  const zip = Utilities.newBlob(Utilities.base64Decode(texto), "application/x-gzip");
+  return JSON.parse(Utilities.ungzip(zip).getDataAsString());
 }
 
 /** Llama a Yahoo, alternando servidores y reintentando si hay bloqueo temporal. */
@@ -1882,7 +2116,12 @@ function descargar_(codigo, desde, hasta) {
     });
     estado = resp.getResponseCode();
 
-    if (estado === 200) return JSON.parse(resp.getContentText()).chart.result[0];
+    if (estado === 200) {
+      const json = JSON.parse(resp.getContentText());
+      const res = json && json.chart && json.chart.result && json.chart.result[0];
+      if (!res) throw new Error("Sin datos de " + codigo + " para ese periodo");
+      return res;
+    }
     if (estado === 400 || estado === 422) throw new Error("Sin datos de " + codigo + " para ese periodo");
     if (estado === 404) throw new Error("Código no encontrado en Yahoo: " + codigo);
     Utilities.sleep(1000 * (i + 1));
@@ -1890,40 +2129,76 @@ function descargar_(codigo, desde, hasta) {
   throw new Error("Yahoo no responde (HTTP " + estado + "). Prueba en unos minutos.");
 }
 
-/** Texto de la página de Yahoo, sin etiquetas. Vacío si no responde. */
+/** Texto de la página de Yahoo, sin etiquetas (caché de 15 min). Vacío si no responde. */
 function paginaYahoo_(codigo) {
+  const cache = CacheService.getScriptCache();
+  const clave = "pag|" + codigo;
+  const guardado = cache.get(clave);
+  if (guardado) return guardado;
+
   const resp = UrlFetchApp.fetch(
     "https://finance.yahoo.com/quote/" + encodeURIComponent(codigo) + "/",
     { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0" } });
   if (resp.getResponseCode() !== 200) return "";
 
-  return resp.getContentText()
+  const texto = resp.getContentText()
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
+  if (texto.length < 100000) cache.put(clave, texto, 900);
+  return texto;
+}
+
+/** Cookie y crumb de Yahoo Finance (caché de 30 min). null si falla. */
+function sesionYahoo_(forzar) {
+  const cache = CacheService.getScriptCache();
+  const clave = "yf|sesion";
+  if (!forzar) {
+    const guardada = cache.get(clave);
+    if (guardada) return JSON.parse(guardada);
+  }
+
+  const inicio = UrlFetchApp.fetch("https://fc.yahoo.com",
+    { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0" } });
+  const cabeceras = inicio.getAllHeaders();
+  const claveCookie = Object.keys(cabeceras).find(k => k.toLowerCase() === "set-cookie");
+  const cookie = [].concat((claveCookie && cabeceras[claveCookie]) || [])
+    .map(c => c.split(";")[0]).join("; ");
+  if (!cookie) return null;
+
+  const r1 = UrlFetchApp.fetch("https://query1.finance.yahoo.com/v1/test/getcrumb", {
+    muteHttpExceptions: true,
+    headers: { "User-Agent": "Mozilla/5.0", "Cookie": cookie }
+  });
+  const crumb = r1.getContentText().trim();
+  if (r1.getResponseCode() !== 200 || !crumb) return null;
+
+  const sesion = { cookie: cookie, crumb: crumb };
+  cache.put(clave, JSON.stringify(sesion), 1800);
+  return sesion;
 }
 
 /** API de resumen de Yahoo, que exige cookie y "crumb". null si falla. */
 function resumenYahoo_(codigo, modulos) {
-  const inicio = UrlFetchApp.fetch("https://fc.yahoo.com",
-    { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0" } });
-  const cookie = [].concat(inicio.getAllHeaders()["Set-Cookie"] || [])
-    .map(c => c.split(";")[0]).join("; ");
-  if (!cookie) return null;
+  for (let intento = 0; intento < 2; intento++) {
+    const sesion = sesionYahoo_(intento > 0);
+    if (!sesion) return null;
 
-  const opciones = {
-    muteHttpExceptions: true,
-    headers: { "User-Agent": "Mozilla/5.0", "Cookie": cookie }
-  };
-  const base = "https://query1.finance.yahoo.com/";
-  const r1 = UrlFetchApp.fetch(base + "v1/test/getcrumb", opciones);
-  if (r1.getResponseCode() !== 200) return null;
-  const crumb = encodeURIComponent(r1.getContentText());
-
-  const r2 = UrlFetchApp.fetch(base + "v10/finance/quoteSummary/" +
-    encodeURIComponent(codigo) + "?modules=" + modulos + "&crumb=" + crumb, opciones);
-  if (r2.getResponseCode() !== 200) return null;
-  return (JSON.parse(r2.getContentText()).quoteSummary.result || [])[0] || null;
+    const url = "https://query1.finance.yahoo.com/v10/finance/quoteSummary/" +
+      encodeURIComponent(codigo) + "?modules=" + modulos +
+      "&crumb=" + encodeURIComponent(sesion.crumb);
+    const resp = UrlFetchApp.fetch(url, {
+      muteHttpExceptions: true,
+      headers: { "User-Agent": "Mozilla/5.0", "Cookie": sesion.cookie }
+    });
+    const estado = resp.getResponseCode();
+    if (estado === 200) {
+      const json = JSON.parse(resp.getContentText());
+      return (json && json.quoteSummary && json.quoteSummary.result && json.quoteSummary.result[0]) || null;
+    }
+    if (estado !== 401 && estado !== 403) return null;
+  }
+  return null;
 }
 
 
@@ -1932,7 +2207,7 @@ function resumenYahoo_(codigo, modulos) {
  * ========================================================================== */
 
 /** Aplica el formato que corresponde a una fórmula =CT(...). */
-function darFormato_(celda, formula) {
+function darFormato_(celda, formula, tope) {
   const args = argumentos_(formula);
   if (!args) return;
 
@@ -1942,6 +2217,8 @@ function darFormato_(celda, formula) {
   const sinDiv = separarSinDividendos_(sinReal);
   const usados = separarDivisa_(sinDiv.args).args
     .filter(x => x !== "" && x !== undefined);
+  // Si el 2.º argumento apunta a una celda vacía, CT devuelve "" (no hay nada que formatear)
+  if (args.length > 1 && !usados.length && !sinDiv.sinDiv) return;
   const tipo = tipoResultado_(usados.length ? usados[0] : undefined, usados[1], sinDiv.sinDiv);
   if (!tipo) return;
 
@@ -1955,7 +2232,7 @@ function darFormato_(celda, formula) {
 
   if (tipo === "FECHA_HORA") {
     aplicar(fila, col, 1, tipo);
-    if (sinHora_(celda)) aplicar(fila, col, 1, "FECHA"); // fondos: solo fecha
+    if (sinHora_(celda, tope)) aplicar(fila, col, 1, "FECHA"); // fondos: solo fecha
     return;
   }
   if (FORMATOS_[tipo]) return aplicar(fila, col, 1, tipo);
@@ -1966,7 +2243,7 @@ function darFormato_(celda, formula) {
   if (tipo === "HOLDINGS") return aplicar(fila + 1, col + 2, 10, "PCT");
 
   // Tablas largas: hay que esperar a que se calculen para saber su tamaño
-  let n = filasDeTabla_(celda);
+  let n = filasDeTabla_(celda, tope);
   const cargada = n !== null;
   // Si aún está cargando, se formatea el hueco libre que va a ocupar
   if (!cargada) {
@@ -1996,23 +2273,23 @@ function darFormato_(celda, formula) {
 /** Qué formato pide el resultado. null = texto o no se puede saber. */
 function tipoResultado_(opcion, fecha1, sinDiv) {
   if (opcion === null) return null;
-  if (opcion === undefined) return "HISTORICO";
+  if (opcion === undefined) return sinDiv ? null : "HISTORICO";
 
   const esFecha = x => x instanceof Date ||
     (typeof x === "number" && x >= 10000) ||
     /^(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}-\d{2}-\d{2})$/.test(String(x).trim());
-  if (esFecha(opcion)) return fecha1 ? "HISTORICO" : "PRECIO";
-  // Dos límites (años, meses, trimestres o fechas) dan una tabla de precios
+  if (esFecha(opcion)) return fecha1 ? (sinDiv ? "PCT" : "HISTORICO") : "PRECIO";
+  // Dos límites (años, meses, trimestres o fechas) dan tabla de precios o rentabilidad sin dividendos
   const esLimite = x => esFecha(x) ||
     /^(19|20)\d{2}([_-](\d{1,2}|[1-4][TQ]|[TQ][1-4]))?$/i.test(String(x).trim());
   if (esLimite(opcion) && fecha1 &&
       (esLimite(fecha1) || /^actual$/i.test(String(fecha1).trim()))) {
-    return "HISTORICO";
+    return sinDiv ? "PCT" : "HISTORICO";
   }
 
   let o = String(opcion).trim().toUpperCase()
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, "");
-  if (o === "") return fecha1 ? "HISTORICO" : null;
+  if (o === "") return null;
   if (fecha1 !== undefined && fecha1 !== null) o = unir_(o, fecha1) || o;
 
   if (!sinDiv && (o === "INICIO" || esPeriodo_(o) ||
@@ -2059,8 +2336,9 @@ function argumentos_(formula) {
       if (c === "(") nivel++;
       if (c === ")") {
         if (nivel === 0) {
-          // Sin envoltorio no puede haber nada detrás: =CT(...)/1000 no es CT
-          if (!m[1] && formula.slice(i + 1).trim()) return null;
+          const resto = formula.slice(i + 1).trim();
+          // Sin envoltorio no puede haber nada detrás; con SI.ERROR solo su separador o cierre
+          if (m[1] ? !/^[;,)]/.test(resto) : resto !== "") return null;
           args.push(actual);
           return args;
         }
@@ -2093,9 +2371,9 @@ function valorArgumento_(hoja, texto) {
 
 /**
  * Espera a la tabla y devuelve cuántas filas tiene, sin la cabecera.
- * 0 si da error y null si sigue cargando.
+ * 0 si da error y null si sigue cargando o se alcanza el tiempo límite.
  */
-function filasDeTabla_(celda) {
+function filasDeTabla_(celda, tope) {
   const hoja = celda.getSheet();
   for (let intento = 0; intento < 10; intento++) {
     SpreadsheetApp.flush();
@@ -2108,17 +2386,19 @@ function filasDeTabla_(celda) {
       return n - 1;
     }
     if (/^#/.test(texto)) return 0; // error
+    if (tope && Date.now() >= tope) return null;
     Utilities.sleep(1000);
   }
   return null;
 }
 
 /** Espera al dato de "actual_fecha" y dice si llega sin hora. */
-function sinHora_(celda) {
+function sinHora_(celda, tope) {
   for (let intento = 0; intento < 5; intento++) {
     SpreadsheetApp.flush();
     const texto = celda.getDisplayValue();
     if (/\d{2}:\d{2}$/.test(texto)) return /00:00$/.test(texto);
+    if (tope && Date.now() >= tope) return false;
     Utilities.sleep(1000);
   }
   return false;
@@ -2177,10 +2457,11 @@ function conEnlace_(formula, celda) {
       " CT(" + arg + sep + ' "NOMBRE"))';
   }
 
-  const col = "INDEX(t" + sep + "0" + sep + "1)";
   return "=LET(t" + sep + " CT(" + arg + sep + ' "holdings")' + sep +
-    " HSTACK(ARRAYFORMULA(IF(" + col + '="Símbolo"' + sep + ' "Símbolo"' + sep +
-    " HYPERLINK(" + url + "&" + col + sep + " " + col + ")))" + sep +
+    " s" + sep + " INDEX(t" + sep + "0" + sep + "1)" + sep +
+    " HSTACK(ARRAYFORMULA(IF(s" + '="Símbolo"' + sep + ' "Símbolo"' + sep +
+    ' IF(s=""' + sep + ' ""' + sep +
+    " HYPERLINK(" + url + "&ENCODEURL(s)" + sep + " s))))" + sep +
     " CHOOSECOLS(t" + sep + "2" + sep + "3)))";
 }
 
@@ -2208,6 +2489,7 @@ function hoyISO_() {
 /** Convierte la entrada (fecha, número de serie o texto) a "yyyy-MM-dd". */
 function fechaISO_(fecha) {
   if (Object.prototype.toString.call(fecha) === "[object Date]") {
+    if (isNaN(fecha.getTime())) throw new Error("Fecha no válida");
     const zona = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
     return Utilities.formatDate(fecha, zona, "yyyy-MM-dd");
   }
@@ -2217,13 +2499,22 @@ function fechaISO_(fecha) {
     return new Date(Date.UTC(1899, 11, 30) + Math.floor(fecha) * 86400000).toISOString().slice(0, 10);
   }
   const t = String(fecha).trim();
+  let a, mes, d;
   const m = t.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2}|\d{4})$/); // dd/mm/aa o dd/mm/aaaa
   if (m) {
-    const anio = m[3].length === 2 ? "20" + m[3] : m[3];
-    return anio + "-" + ("0" + m[2]).slice(-2) + "-" + ("0" + m[1]).slice(-2);
+    a = Number(m[3].length === 2 ? "20" + m[3] : m[3]);
+    mes = Number(m[2]);
+    d = Number(m[1]);
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(t)) {
+    [a, mes, d] = t.split("-").map(Number);
+  } else {
+    throw new Error("Fecha no válida: " + t);
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
-  throw new Error("Fecha no válida: " + t);
+  const dt = new Date(Date.UTC(a, mes - 1, d));
+  if (dt.getUTCFullYear() !== a || dt.getUTCMonth() !== mes - 1 || dt.getUTCDate() !== d) {
+    throw new Error("Fecha no válida: " + t);
+  }
+  return dt.toISOString().slice(0, 10);
 }
 
 /** Resta días naturales a una fecha. */
